@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Performance Regression Tracker</title>
+    <link rel="stylesheet" href="styles.css">
+    <script>if (localStorage.getItem('darkMode') === 'true') document.documentElement.classList.add('dark');</script>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <div class="header-title">
+                <h1>Performance Regression Tracker</h1>
+                <div class="header-controls">
+                    <button id="dark-mode-toggle" class="dark-mode-btn">&#9790; Dark Mode</button>
+                    <a href="https://firefox-source-docs.mozilla.org/testing/perfdocs/perftest-in-a-nutshell.html#help-i-have-a-regression-what-do-i-do" target="_blank" class="help-icon" title="Handling regression bugs">&#63;</a>
+                </div>
+            </div>
+        </header>
+
+        <div class="info-section">
+            <p>Performance regressions caught by perf sheriffing since 2021, and how their bugs were resolved, broken down per test. Bugs come from the <code>perf-alert</code> keyword (<a href="https://sql.telemetry.mozilla.org/queries/127896" target="_blank">redash query 127896</a>). The tests in each alert are parsed from the regression table in comment 0. If that table was truncated, the full list comes from the Treeherder alert summary while it's still available (about 1 year).</p>
+            <p>Grouping by task label uses the label of the latest job that ran each test's perf signature. Signatures that stopped running before their label was recorded are grouped as unknown, which covers most bugs from before 2025.</p>
+        </div>
+
+        <div id="status" class="status">Loading bug list&hellip;</div>
+
+        <div class="filters" id="filters" hidden>
+            <label>Range
+                <select id="filter-range">
+                    <option value="1">Last year</option>
+                    <option value="2">Last 2 years</option>
+                    <option value="3">Last 3 years</option>
+                    <option value="5">Last 5 years</option>
+                    <option value="since-2021" selected>Since 2021</option>
+                </select>
+            </label>
+            <label>Framework
+                <select id="filter-framework"><option value="">All</option></select>
+            </label>
+            <label>Product
+                <select id="filter-product"><option value="">All</option></select>
+            </label>
+            <label>Group by
+                <select id="filter-group">
+                    <option value="name">Suite + test</option>
+                    <option value="suite">Suite only</option>
+                    <option value="label">Task label</option>
+                </select>
+            </label>
+            <label class="search">Search
+                <input id="filter-search" type="search" placeholder="Test, suite, or bug number">
+            </label>
+            <button id="export-json" class="export-btn" title="Download all bugs, their parsed tests, and per-test resolution counts">Export JSON</button>
+        </div>
+
+        <div id="content" hidden>
+            <div class="tiles" id="tiles"></div>
+
+            <section class="panel viz-root">
+                <h2>Regression bugs per quarter, by resolution</h2>
+                <div class="legend" id="legend"></div>
+                <div class="chart" id="chart"></div>
+                <div class="tooltip" id="tooltip" hidden></div>
+            </section>
+
+            <section class="panel viz-root">
+                <div class="panel-header">
+                    <h2 id="table-title">Resolutions per test</h2>
+                    <span class="hint">Click a row to see its bugs. Click a column header to sort.</span>
+                </div>
+                <div class="table-wrap">
+                    <table class="tests-table">
+                        <thead id="tests-head"></thead>
+                        <tbody id="tests-body"></tbody>
+                    </table>
+                </div>
+                <button id="show-more" class="show-more" hidden>Show more</button>
+            </section>
+
+            <details class="panel" id="unparsed">
+                <summary id="unparsed-summary">Bugs without a regression table</summary>
+                <p class="hint">These bugs have the <code>perf-alert</code> keyword, but comment 0 has no Perfherder regression table. Usually they're regressor bugs, improvement-only alerts, or bugs about the tests themselves.</p>
+                <ul id="unparsed-list" class="bug-list"></ul>
+            </details>
+        </div>
+    </div>
+
+    <script src="parse.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>
