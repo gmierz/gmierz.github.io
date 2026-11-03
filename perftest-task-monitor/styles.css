@@ -1,0 +1,404 @@
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+:root {
+    --page-bg: #f5f5f5;
+    --surface-1: #fcfcfb;
+    --border: #e4e3df;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted: #7a7974;
+    --grid: #ebeae6;
+    --baseline: #b5b4ae;
+    --hover: rgba(11, 11, 11, 0.05);
+    --link: #2a62b8;
+
+    --status-running: #2a78d6;
+    --status-pending: #7a7974;
+    --status-success: #1b8a5a;
+    --status-testfailed: #c76a00;
+    --status-busted: #c62828;
+    --status-exception: #7b3fbf;
+    --status-other: #b5b4ae;
+}
+
+html.dark {
+    --page-bg: #111110;
+    --surface-1: #1a1a19;
+    --border: #33332f;
+    --text-primary: #ffffff;
+    --text-secondary: #c3c2b7;
+    --text-muted: #8f8e86;
+    --grid: #2a2a27;
+    --baseline: #5c5b55;
+    --hover: rgba(255, 255, 255, 0.06);
+    --link: #86b6ef;
+
+    --status-running: #5b9ff0;
+    --status-pending: #8f8e86;
+    --status-success: #2fb37a;
+    --status-testfailed: #e08a2a;
+    --status-busted: #ef5350;
+    --status-exception: #a57be6;
+    --status-other: #5c5b55;
+    color-scheme: dark;
+}
+
+body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+    background-color: var(--page-bg);
+    color: var(--text-primary);
+    line-height: 1.6;
+}
+
+a {
+    color: var(--link);
+}
+
+code {
+    font-size: 0.9em;
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: var(--hover);
+}
+
+.container {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 20px;
+}
+
+header {
+    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    color: white;
+    padding: 30px;
+    border-radius: 10px;
+    margin-bottom: 20px;
+    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+}
+
+header h1 {
+    font-size: 2rem;
+    margin-bottom: 5px;
+}
+
+.header-title {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.header-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.dark-mode-btn {
+    padding: 6px 14px;
+    width: 130px;
+    text-align: center;
+    background: rgba(255, 255, 255, 0.15);
+    color: white;
+    border: 1px solid rgba(255, 255, 255, 0.4);
+    border-radius: 20px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.2s;
+}
+
+.dark-mode-btn:hover {
+    background: rgba(255, 255, 255, 0.25);
+}
+
+.info-section,
+.panel,
+.filters,
+.status {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 20px;
+    margin-bottom: 20px;
+}
+
+.info-section {
+    color: var(--text-secondary);
+}
+
+.status {
+    color: var(--text-secondary);
+}
+
+.status.error {
+    color: #c62828;
+    border-color: #c62828;
+}
+
+/* Filters: one row above the table. */
+.filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    align-items: flex-end;
+}
+
+.filters label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.filters label.search {
+    flex: 1;
+    min-width: 220px;
+}
+
+.filters select,
+.filters input {
+    padding: 6px 10px;
+    font-size: 0.9rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface-1);
+    color: var(--text-primary);
+}
+
+.btn {
+    padding: 6px 14px;
+    font-size: 0.9rem;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface-1);
+    color: var(--text-primary);
+    cursor: pointer;
+}
+
+.btn:hover:not(:disabled) {
+    background: var(--hover);
+}
+
+.btn:disabled {
+    cursor: progress;
+    color: var(--text-muted);
+}
+
+/* Refresh status */
+.refresh-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+    margin-bottom: 20px;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+}
+
+.refresh-bar .btn {
+    margin-left: auto;
+}
+
+.refresh-bar .stale {
+    color: var(--status-busted);
+    font-weight: 600;
+}
+
+/* Stat tiles */
+.tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-bottom: 20px;
+}
+
+.tile {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    text-align: left;
+    font: inherit;
+    color: inherit;
+}
+
+.tile[data-filter] {
+    cursor: pointer;
+}
+
+.tile[data-filter]:hover {
+    background: var(--hover);
+}
+
+.tile:disabled {
+    color: inherit;
+}
+
+.tile-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.tile-value {
+    font-size: 1.9rem;
+    font-weight: 700;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+}
+
+.tile-sub {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+}
+
+/* Panels */
+.panel h2 {
+    font-size: 1.1rem;
+    margin-bottom: 8px;
+}
+
+.panel-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.hint,
+.muted {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+/* Table */
+.table-wrap {
+    overflow-x: auto;
+    max-height: 75vh;
+    overflow-y: auto;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+}
+
+th,
+td {
+    padding: 6px 8px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+}
+
+th {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    position: sticky;
+    top: 0;
+    background: var(--surface-1);
+    z-index: 1;
+}
+
+th.sortable {
+    cursor: pointer;
+    user-select: none;
+}
+
+th.sortable:hover {
+    color: var(--text-primary);
+}
+
+tbody tr:hover {
+    background: var(--hover);
+}
+
+.num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+td.live {
+    font-weight: 700;
+}
+
+td.job-type {
+    min-width: 280px;
+    word-break: break-word;
+}
+
+td.platform,
+td.machine {
+    white-space: nowrap;
+}
+
+td.empty {
+    text-align: center;
+    padding: 24px;
+}
+
+.mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.8rem;
+    white-space: nowrap;
+}
+
+div.links {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    white-space: nowrap;
+}
+
+/* Status pills: a colored dot plus the text, so color is never the only cue. */
+.pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    font-weight: 600;
+}
+
+.pill .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--status-other);
+    flex-shrink: 0;
+}
+
+.status-running .dot { background: var(--status-running); }
+.status-pending .dot { background: transparent; border: 2px solid var(--status-pending); }
+.status-success .dot { background: var(--status-success); }
+.status-testfailed .dot { background: var(--status-testfailed); }
+.status-busted .dot { background: var(--status-busted); }
+.status-exception .dot { background: var(--status-exception); }
+
+.status-running .dot {
+    animation: pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes pulse {
+    50% { opacity: 0.35; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .status-running .dot { animation: none; }
+}
+
+.show-more {
+    margin-top: 12px;
+}

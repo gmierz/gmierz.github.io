@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Perftest Task Monitor</title>
+    <link rel="stylesheet" href="styles.css">
+    <script>if (localStorage.getItem('darkMode') === 'true') document.documentElement.classList.add('dark');</script>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <div class="header-title">
+                <h1>Perftest Task Monitor</h1>
+                <div class="header-controls">
+                    <button id="dark-mode-toggle" class="dark-mode-btn">&#9790; Dark Mode</button>
+                </div>
+            </div>
+        </header>
+
+        <div class="info-section">
+            <p>Pending, running, and recently completed performance test tasks on autoland, mozilla-central, and try, from <a href="https://sql.telemetry.mozilla.org/queries/130849" target="_blank">redash query 130849</a>. The page reloads the query results every 5 minutes. The data itself is only as fresh as the query's last run, which is shown below.</p>
+        </div>
+
+        <div id="status" class="status">Loading tasks&hellip;</div>
+
+        <div class="refresh-bar" id="refresh-bar" hidden>
+            <span id="retrieved"></span>
+            <span id="countdown" class="muted"></span>
+            <button id="refresh-now" class="btn">Refresh now</button>
+        </div>
+
+        <div class="tiles" id="tiles" hidden></div>
+
+        <div class="filters" id="filters" hidden>
+            <label>State
+                <select id="filter-state"><option value="">All</option></select>
+            </label>
+            <label>Result
+                <select id="filter-result"><option value="">All</option></select>
+            </label>
+            <label>Repository
+                <select id="filter-repository"><option value="">All</option></select>
+            </label>
+            <label>Tier
+                <select id="filter-tier"><option value="">All</option></select>
+            </label>
+            <label>Group
+                <select id="filter-group"><option value="">All</option></select>
+            </label>
+            <label>Platform
+                <select id="filter-platform"><option value="">All</option></select>
+            </label>
+            <label class="search">Search
+                <input id="filter-search" type="search" placeholder="Job type, symbol, machine, revision, or task ID">
+            </label>
+            <button id="clear-filters" class="btn">Clear</button>
+        </div>
+
+        <section class="panel" id="content" hidden>
+            <div class="panel-header">
+                <h2 id="table-title">Tasks</h2>
+                <span class="hint">Click a column header to sort, and click again to reverse it.</span>
+            </div>
+            <div class="table-wrap">
+                <table class="tasks-table">
+                    <thead id="tasks-head"></thead>
+                    <tbody id="tasks-body"></tbody>
+                </table>
+            </div>
+            <button id="show-more" class="btn show-more" hidden>Show more</button>
+        </section>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
