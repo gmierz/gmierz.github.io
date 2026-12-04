@@ -239,6 +239,7 @@ async function fetchInvalidAlerts() {
             created: row.created,
             framework: row.framework,
             isRegression: row.is_regression,
+            ratio: row.amount_pct,
         }));
     return { alerts, suites };
 }

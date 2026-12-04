@@ -454,6 +454,20 @@ td.strong {
     padding: 8px 12px 12px 30px;
 }
 
+.platform-breakdown {
+    margin-bottom: 14px;
+}
+
+.platform-table {
+    font-size: 0.8rem;
+    margin-top: 6px;
+}
+
+.platform-table th {
+    position: static;
+    background: transparent;
+}
+
 .bugs-table {
     font-size: 0.8rem;
 }

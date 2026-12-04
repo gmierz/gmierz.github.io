@@ -5,7 +5,7 @@ const ALERT_CACHE_PREFIX = 'prt-alert-v2-';
 const LEGACY_ALERT_CACHE_PREFIX = 'prt-alert-';
 const TASK_LABEL_CACHE = 'prt-task-labels';
 const TASK_LABEL_FILE = 'task-labels.json';
-const INVALID_ALERTS_CACHE = 'prt-invalid-alerts-v2';
+const INVALID_ALERTS_CACHE = 'prt-invalid-alerts-v3';
 const INVALID_ALERTS_MAX_AGE = 24 * 3600 * 1000;
 const PAGE_SIZE = 100;
 const GROUP_NAMES = {
@@ -28,6 +28,12 @@ const RES_KEYS = {
     'Open': 'open',
 };
 
+// Sorting and number filters for one table: the main one, or the platform table of an expanded row.
+// `filters` maps a column key to the test for what was typed in its filter box, `texts` to the text itself.
+function newView() {
+    return { sort: { key: 'total', dir: -1 }, filters: {}, texts: {} };
+}
+
 const state = {
     bugs: [],
     unparsed: [],
@@ -35,10 +41,10 @@ const state = {
     invalidAlerts: null,
     // Date of the oldest invalid alert Treeherder still has.
     invalidSince: null,
-    sort: { key: 'total', dir: -1 },
-    // Column key -> test for the number typed into that column's filter box.
-    columnFilters: {},
-    expanded: new Set(),
+    // Sorting and column filters of the main table.
+    view: newView(),
+    // Key of each expanded row -> the view of its platform table.
+    expanded: new Map(),
     visibleRows: PAGE_SIZE,
     // "repo:signature_id" -> task label, or null when it can't be resolved.
     taskLabels: null,
@@ -139,7 +145,7 @@ async function load() {
 function clearLegacyAlertCache() {
     try {
         for (const key of Object.keys(localStorage)) {
-            if ((key.startsWith(LEGACY_ALERT_CACHE_PREFIX) && !key.startsWith(ALERT_CACHE_PREFIX)) || key === 'prt-invalid-alerts') {
+            if ((key.startsWith(LEGACY_ALERT_CACHE_PREFIX) && !key.startsWith(ALERT_CACHE_PREFIX)) || (key.startsWith('prt-invalid-alerts') && key !== INVALID_ALERTS_CACHE)) {
                 localStorage.removeItem(key);
             }
         }
@@ -223,7 +229,7 @@ async function loadInvalidAlerts() {
     let data = null;
     try {
         const cached = JSON.parse(localStorage.getItem(INVALID_ALERTS_CACHE));
-        if (cached && cached.suites && Date.now() - cached.fetchedAt < INVALID_ALERTS_MAX_AGE) data = cached;
+        if (cached && Date.now() - cached.fetchedAt < INVALID_ALERTS_MAX_AGE) data = cached;
     } catch (e) {
         // Storage unavailable or unreadable.
     }
@@ -435,7 +441,7 @@ function serializeBug(bug) {
 }
 
 function serializeGroups(groupBy) {
-    return aggregateByTest(state.bugs, groupBy, state.invalidAlerts || [])
+    return aggregate(state.bugs, test => groupKey(test, groupBy), state.invalidAlerts || [])
         .sort((a, b) => b.total - a.total)
         .map(g => ({
             [{ name: 'test', suite: 'suite', label: 'task_label' }[groupBy]]: g.key,
@@ -450,6 +456,8 @@ function serializeGroups(groupBy) {
             invalid_vs_fixed: state.invalidAlerts ? invalidVsFixed(g) : null,
             value: state.invalidAlerts ? valueScore(g) : null,
             trust_score: state.invalidAlerts ? trustScore(g) : null,
+            median_invalid_alert_size: state.invalidAlerts ? g.invalidSize : null,
+            median_fixed_alert_size: g.fixedSize,
             last_regression: g.last ? g.last.toISOString() : null,
             bugs: g.bugs.map(({ bug, platforms }) => ({ id: bug.id, resolution_group: bug.group, platforms })),
         }));
@@ -546,34 +554,41 @@ function newGroup(key) {
         frameworks: new Map(),
         bugs: [],
         invalidAlerts: [],
+        // Sizes (% change) of the regression alerts in fixed bugs.
+        fixedSizes: [],
         counts: Object.fromEntries(RESOLUTIONS.map(r => [r, 0])),
         last: null,
     };
 }
 
-// With invalidOnlyGroups, tests that only ever produced invalid alerts get a group too.
-function aggregateByTest(bugs, groupBy, invalidAlerts = [], invalidOnlyGroups = true) {
+// Groups bugs and invalid alerts by keyOf(test); tests and alerts it returns null for are skipped.
+// With invalidOnlyGroups, keys that only ever had invalid alerts get a group too.
+function aggregate(bugs, keyOf, invalidAlerts = [], invalidOnlyGroups = true) {
     const groups = new Map();
     for (const bug of bugs) {
         const seen = new Map();
         for (const test of bug.tests) {
-            const key = groupKey(test, groupBy);
-            if (!seen.has(key)) seen.set(key, { platforms: new Set(), suites: new Set() });
+            const key = keyOf(test);
+            if (key === null) continue;
+            if (!seen.has(key)) seen.set(key, { platforms: new Set(), suites: new Set(), sizes: [] });
             seen.get(key).platforms.add(test.platform);
             seen.get(key).suites.add(test.suite);
+            if (test.ratio !== null) seen.get(key).sizes.push(Math.abs(test.ratio));
         }
-        for (const [key, { platforms, suites }] of seen) {
+        for (const [key, { platforms, suites, sizes }] of seen) {
             if (!groups.has(key)) groups.set(key, newGroup(key));
             const group = groups.get(key);
             for (const suite of suites) group.suites.add(suite);
             group.bugs.push({ bug, platforms: [...platforms].sort() });
             group.counts[bug.group]++;
+            if (bug.group === 'Fixed') group.fixedSizes.push(...sizes);
             group.frameworks.set(bug.framework, (group.frameworks.get(bug.framework) || 0) + 1);
             if (!group.last || bug.created > group.last) group.last = bug.created;
         }
     }
     for (const alert of invalidAlerts) {
-        const key = groupKey(alert, groupBy);
+        const key = keyOf(alert);
+        if (key === null) continue;
         if (!groups.has(key)) {
             if (!invalidOnlyGroups) continue;
             groups.set(key, newGroup(key));
@@ -591,11 +606,22 @@ function aggregateByTest(bugs, groupBy, invalidAlerts = [], invalidOnlyGroups = 
         group.fixRate = closed ? group.counts.Fixed / closed : null;
         // Fixed bugs from the period the invalid alerts cover, so the two can be compared.
         group.fixedSinceAlerts = group.bugs.filter(({ bug }) => bug.group === 'Fixed' && bug.created >= state.invalidSince).length;
+        // Bugs only list regressions, so improvements are left out of the invalid side too.
+        group.invalidSize = median(group.invalidAlerts.filter(a => a.isRegression).map(a => a.ratio));
+        group.fixedSize = median(group.fixedSizes);
         // A bug covers a whole alert summary, so invalid alerts count once per summary next to bugs.
         group.invalidSummaries = new Set(group.invalidAlerts.map(a => a.summaryId)).size;
         group.bugs.sort((a, b) => b.bug.created - a.bug.created);
         return group;
     });
+}
+
+// An expanded row's results split by platform, in the same shape as the main rows.
+// A bug that covers several platforms counts on each of them.
+function platformRows(group) {
+    const groupBy = $('filter-group').value;
+    const platformOf = test => (groupKey(test, groupBy) === group.key ? test.platform : null);
+    return aggregate(group.bugs.map(({ bug }) => bug), platformOf, group.invalidAlerts);
 }
 
 function matchesSearch(group, search) {
@@ -619,7 +645,7 @@ function median(values) {
 function render() {
     const filters = currentFilters();
     let bugs = filterBugs(state.bugs, filters);
-    let rows = aggregateByTest(bugs, filters.groupBy, filterInvalidAlerts(filters), !filters.product)
+    let rows = aggregate(bugs, test => groupKey(test, filters.groupBy), filterInvalidAlerts(filters), !filters.product)
         .filter(g => matchesSearch(g, filters.search));
     if (filters.search) {
         // Scope the tiles and chart to the bugs behind the matching tests.
@@ -824,6 +850,11 @@ function shownPercent(rate) {
     return rate === null ? null : Math.round(rate * 100);
 }
 
+// An alert size as its cell shows it, to one decimal.
+function shownSize(size) {
+    return size === null ? null : Math.round(size * 10) / 10;
+}
+
 // `filter` returns the number a cell shows, or null when it shows a dash.
 const COLUMNS = [
     { key: 'key', label: 'Test', sort: g => g.key.toLowerCase() },
@@ -836,82 +867,112 @@ const COLUMNS = [
     { key: 'invalidVsFixed', label: 'Invalid rate', sort: g => invalidVsFixed(g) ?? -1, num: true, filter: g => shownPercent(invalidVsFixed(g)), title: 'Invalid alerts / (invalid alerts + fixed bugs). Only bugs filed since the oldest invalid alert in Treeherder are counted, so both cover the same period.' },
     { key: 'value', label: 'Value', sort: g => valueScore(g) ?? -1, num: true, filter: g => shownPercent(valueScore(g)), title: 'Fixed bugs / (resolved bugs + invalid alert summaries). The fix rate, lowered by how often the test produced invalid alerts.' },
     { key: 'trust', label: 'Trust', sort: g => trustScore(g) ?? -1, num: true, filter: g => shownPercent(trustScore(g)), title: 'Fixed bugs / (fixed bugs + invalid bugs + invalid alert summaries). Bugs with other resolutions are left out.' },
+    { key: 'invalidSize', label: 'Invalid size', sort: g => g.invalidSize ?? -1, num: true, filter: g => shownSize(g.invalidSize), title: 'Median size (% change) of the regression alerts marked invalid in Treeherder' },
+    { key: 'fixedSize', label: 'Fixed size', sort: g => g.fixedSize ?? -1, num: true, filter: g => shownSize(g.fixedSize), title: 'Median size (% change) of the regression alerts in fixed bugs' },
     { key: 'last', label: 'Last regression', sort: g => g.last, num: true },
 ];
 
-// One filter box under each number column. Rendered once, so typing doesn't lose focus when the table redraws.
+function headerHTML(view, firstLabel) {
+    return COLUMNS.map(c => {
+        const label = c.key === 'key' ? firstLabel : c.label;
+        const arrow = view.sort.key === c.key ? (view.sort.dir < 0 ? ' ▾' : ' ▴') : '';
+        const swatch = RES_KEYS[c.key] ? `<span class="swatch res-${RES_KEYS[c.key]}"></span>` : '';
+        return `<th class="${c.num ? 'num' : ''} ${c.sort ? 'sortable' : ''}" data-key="${escapeHTML(c.key)}" ${c.title ? `title="${escapeHTML(c.title)}"` : ''}>${swatch}${escapeHTML(label)}${arrow}</th>`;
+    }).join('');
+}
+
+function onSortClick(headRow, view, rerender) {
+    headRow.querySelectorAll('th.sortable').forEach(th => {
+        th.addEventListener('click', () => {
+            const key = th.dataset.key;
+            view.sort = view.sort.key === key ? { key, dir: -view.sort.dir } : { key, dir: key === 'key' || key === 'framework' ? 1 : -1 };
+            rerender();
+        });
+    });
+}
+
+// One filter box under each number column, holding what was typed for this view.
+function filterRowHTML(view) {
+    return COLUMNS.map(c => {
+        if (!c.filter) return '<th></th>';
+        const text = view.texts[c.key] || '';
+        return `<th class="num"><input class="column-filter ${text && !view.filters[c.key] ? 'bad' : ''}" data-key="${escapeHTML(c.key)}" value="${escapeHTML(text)}" aria-label="Filter ${escapeHTML(c.label)}" title="Filter, e.g. >5, <=20, 3 or 10-50"></th>`;
+    }).join('');
+}
+
+function applyFilterInput(view, input) {
+    const key = input.dataset.key;
+    const text = input.value.trim();
+    const test = parseNumberFilter(text);
+    input.classList.toggle('bad', Boolean(text) && !test);
+    view.texts[key] = text;
+    if (test) view.filters[key] = test;
+    else delete view.filters[key];
+}
+
+// The rows that pass the view's filters, in its sort order.
+function viewRows(rows, view) {
+    const column = COLUMNS.find(c => c.key === view.sort.key);
+    return rows
+        .filter(group => COLUMNS.every(c => {
+            const test = view.filters[c.key];
+            if (!test) return true;
+            const value = c.filter(group);
+            return value !== null && test(value);
+        }))
+        .sort((a, b) => {
+            const va = column.sort(a);
+            const vb = column.sort(b);
+            if (va < vb) return -view.sort.dir;
+            if (va > vb) return view.sort.dir;
+            return b.total - a.total;
+        });
+}
+
+// The main table's filter row is rendered once, so typing doesn't lose focus when the table redraws.
 function setupColumnFilters() {
-    $('tests-filters').innerHTML = COLUMNS.map(c => (c.filter
-        ? `<th class="num"><input class="column-filter" data-key="${escapeHTML(c.key)}" aria-label="Filter ${escapeHTML(c.label)}" title="Filter, e.g. >5, <=20, 3 or 10-50"></th>`
-        : '<th></th>')).join('');
+    $('tests-filters').innerHTML = filterRowHTML(state.view);
     let timer = null;
     $('tests-filters').addEventListener('input', event => {
-        const input = event.target;
-        const text = input.value.trim();
-        const test = parseNumberFilter(text);
-        input.classList.toggle('bad', Boolean(text) && !test);
-        if (test) state.columnFilters[input.dataset.key] = test;
-        else delete state.columnFilters[input.dataset.key];
+        applyFilterInput(state.view, event.target);
         clearTimeout(timer);
         timer = setTimeout(() => { state.visibleRows = PAGE_SIZE; renderTable(state.lastRows); }, 200);
     });
 }
 
-function passesColumnFilters(group) {
-    return COLUMNS.every(c => {
-        const test = state.columnFilters[c.key];
-        if (!test) return true;
-        const value = c.filter(group);
-        return value !== null && test(value);
-    });
+// A row's cells after its first one, which differs between the main table and the platform tables.
+function rowCellsHTML(g) {
+    const bar = RESOLUTIONS.filter(r => g.counts[r]).map(r =>
+        `<span class="res-${RES_KEYS[r]}" style="flex-grow:${g.counts[r]}" title="${escapeHTML(r)}: ${g.counts[r]}"></span>`).join('');
+    return `<td>${escapeHTML(g.framework)}</td>
+        <td class="num strong">${g.total}</td>
+        <td><div class="res-bar">${bar}</div></td>
+        ${RESOLUTIONS.map(r => `<td class="num ${g.counts[r] ? '' : 'zero'}">${g.counts[r]}</td>`).join('')}
+        <td class="num">${g.fixRate === null ? '–' : Math.round(g.fixRate * 100) + '%'}</td>
+        ${renderInvalidCell(g)}
+        ${renderInvalidVsFixedCell(g)}
+        ${renderValueCell(g)}
+        ${renderTrustCell(g)}
+        ${renderSizeCell(g.invalidSize, `${g.invalidAlerts.filter(a => a.isRegression).length} invalid regression alerts`, state.invalidAlerts)}
+        ${renderSizeCell(g.fixedSize, `${g.fixedSizes.length} regression alerts in ${g.counts.Fixed} fixed bugs`, true)}
+        <td class="num">${formatDate(g.last)}</td>`;
 }
 
 function renderTable(allRows) {
-    const rows = allRows.filter(passesColumnFilters);
-    const column = COLUMNS.find(c => c.key === state.sort.key);
-    rows.sort((a, b) => {
-        const va = column.sort(a);
-        const vb = column.sort(b);
-        if (va < vb) return -state.sort.dir;
-        if (va > vb) return state.sort.dir;
-        return b.total - a.total;
-    });
-
+    const rows = viewRows(allRows, state.view);
     const groupLabel = GROUP_NAMES[$('filter-group').value].one;
     $('table-title').textContent = `Resolutions per ${groupLabel.toLowerCase()} (${rows.length.toLocaleString()})`;
-    $('tests-head').innerHTML = COLUMNS.map(c => {
-        const label = c.key === 'key' ? groupLabel : c.label;
-        const arrow = state.sort.key === c.key ? (state.sort.dir < 0 ? ' ▾' : ' ▴') : '';
-        const swatch = RES_KEYS[c.key] ? `<span class="swatch res-${RES_KEYS[c.key]}"></span>` : '';
-        return `<th class="${c.num ? 'num' : ''} ${c.sort ? 'sortable' : ''}" data-key="${escapeHTML(c.key)}" ${c.title ? `title="${escapeHTML(c.title)}"` : ''}>${swatch}${escapeHTML(label)}${arrow}</th>`;
-    }).join('');
-    $('tests-head').querySelectorAll('th.sortable').forEach(th => {
-        th.addEventListener('click', () => {
-            const key = th.dataset.key;
-            state.sort = state.sort.key === key ? { key, dir: -state.sort.dir } : { key, dir: key === 'key' || key === 'framework' ? 1 : -1 };
-            renderTable(allRows);
-        });
-    });
+    $('tests-head').innerHTML = headerHTML(state.view, groupLabel);
+    onSortClick($('tests-head'), state.view, () => renderTable(allRows));
 
     const visible = rows.slice(0, state.visibleRows);
     $('tests-body').innerHTML = visible.map(g => {
         const expanded = state.expanded.has(g.key);
-        const bar = RESOLUTIONS.filter(r => g.counts[r]).map(r =>
-            `<span class="res-${RES_KEYS[r]}" style="flex-grow:${g.counts[r]}" title="${escapeHTML(r)}: ${g.counts[r]}"></span>`).join('');
         let html = `<tr class="test-row ${expanded ? 'expanded' : ''}" data-key="${escapeHTML(g.key)}">
             <td class="test-name"><span class="caret">${expanded ? '▾' : '▸'}</span>${escapeHTML(g.key)}</td>
-            <td>${escapeHTML(g.framework)}</td>
-            <td class="num strong">${g.total}</td>
-            <td><div class="res-bar">${bar}</div></td>
-            ${RESOLUTIONS.map(r => `<td class="num ${g.counts[r] ? '' : 'zero'}">${g.counts[r]}</td>`).join('')}
-            <td class="num">${g.fixRate === null ? '–' : Math.round(g.fixRate * 100) + '%'}</td>
-            ${renderInvalidCell(g)}
-            ${renderInvalidVsFixedCell(g)}
-            ${renderValueCell(g)}
-            ${renderTrustCell(g)}
-            <td class="num">${formatDate(g.last)}</td>
+            ${rowCellsHTML(g)}
         </tr>`;
-        if (expanded) html += `<tr class="detail-row"><td colspan="${COLUMNS.length}">${renderBugDetails(g)}</td></tr>`;
+        if (expanded) html += `<tr class="detail-row"><td colspan="${COLUMNS.length}">${platformTableHTML(g)}${renderBugDetails(g)}</td></tr>`;
         return html;
     }).join('');
 
@@ -919,9 +980,19 @@ function renderTable(allRows) {
         tr.addEventListener('click', () => {
             const key = tr.dataset.key;
             if (state.expanded.has(key)) state.expanded.delete(key);
-            else state.expanded.add(key);
+            else state.expanded.set(key, newView());
             renderTable(allRows);
         });
+    });
+    $('tests-body').querySelectorAll('.platform-table').forEach(table => {
+        const group = visible.find(g => g.key === table.dataset.key);
+        const view = state.expanded.get(group.key);
+        // Typing in a filter only redraws this table's rows, so the box keeps focus.
+        table.querySelector('.platform-filters').addEventListener('input', event => {
+            applyFilterInput(view, event.target);
+            renderPlatformRows(table, group, view);
+        });
+        renderPlatformRows(table, group, view);
     });
     $('tests-body').querySelectorAll('.fetch-comments').forEach(button => {
         button.addEventListener('click', () => loadGroupComments(button.dataset.key));
@@ -930,6 +1001,30 @@ function renderTable(allRows) {
     const more = $('show-more');
     more.hidden = rows.length <= state.visibleRows;
     more.textContent = `Show more (${(rows.length - visible.length).toLocaleString()} remaining)`;
+}
+
+// The platform breakdown of an expanded row: the main table's columns with their own sorting and filters.
+function platformTableHTML(group) {
+    return `<div class="platform-breakdown">
+        <strong>By platform</strong>
+        <span class="hint">A bug that covers several platforms counts on each of them.</span>
+        <table class="platform-table" data-key="${escapeHTML(group.key)}">
+            <thead>
+                <tr class="platform-head"></tr>
+                <tr class="platform-filters">${filterRowHTML(state.expanded.get(group.key))}</tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+    </div>`;
+}
+
+function renderPlatformRows(table, group, view) {
+    const head = table.querySelector('.platform-head');
+    head.innerHTML = headerHTML(view, 'Platform');
+    onSortClick(head, view, () => renderPlatformRows(table, group, view));
+    table.querySelector('tbody').innerHTML = viewRows(platformRows(group), view)
+        .map(g => `<tr><td>${escapeHTML(g.key || 'Unknown')}</td>${rowCellsHTML(g)}</tr>`)
+        .join('');
 }
 
 function renderInvalidCell(group) {
@@ -949,6 +1044,11 @@ function renderValueCell(group) {
     const value = valueScore(group);
     if (!state.invalidAlerts || value === null) return '<td class="num zero">–</td>';
     return `<td class="num" title="${group.counts.Fixed} fixed of ${group.total - group.counts.Open} resolved bugs and ${group.invalidSummaries} invalid alert summaries">${Math.round(value * 100)}%</td>`;
+}
+
+function renderSizeCell(size, title, loaded) {
+    if (!loaded || size === null) return '<td class="num zero">–</td>';
+    return `<td class="num" title="${escapeHTML(title)}">${shownSize(size)}%</td>`;
 }
 
 function renderTrustCell(group) {
