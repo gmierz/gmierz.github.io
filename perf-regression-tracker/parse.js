@@ -4,11 +4,11 @@
 const REDASH_URL = 'https://sql.telemetry.mozilla.org/api/queries/127896/results.json?api_key=Idg0N71FyFDeAeggxj55XhnrDBqGDlJOjUziZlUl';
 const BUGZILLA_REST = 'https://bugzilla.mozilla.org/rest/bug';
 const TREEHERDER_ALERT_SUMMARY = 'https://treeherder.mozilla.org/api/performance/alertsummary/';
-const TREEHERDER_FRAMEWORKS = 'https://treeherder.mozilla.org/api/performance/framework/';
 const TREEHERDER_PROJECT = 'https://treeherder.mozilla.org/api/project';
-// Treeherder uses the same value for invalid alert summaries and invalid alerts.
+// Every alert Treeherder still has, any status, with its summary and signature.
+const ALERTS_REDASH_URL = 'https://sql.telemetry.mozilla.org/api/queries/132569/results.json?api_key=Wb1CtcU2HtuzXaDZyvkrCPk1C6XK6XkSLI8lcee6';
+// Treeherder's status for an alert that sheriffs marked invalid.
 const STATUS_INVALID = 3;
-const SUMMARY_PAGE_SIZE = 50;
 const BUG_BATCH_SIZE = 200;
 const FETCH_CONCURRENCY = 4;
 const YEARS_BACK = 5;
@@ -221,40 +221,26 @@ async function fetchAlertSummaryTests(alertId) {
         }));
 }
 
-// Alerts that sheriffs marked invalid, one entry per alert. The API can only
-// filter on the summary's status, and listing every summary is too slow, so
-// this covers summaries that are invalid as a whole. Invalid alerts inside a
-// summary that also has valid alerts are not included.
-async function fetchInvalidAlerts(onProgress) {
-    const pageURL = page => `${TREEHERDER_ALERT_SUMMARY}?status=${STATUS_INVALID}&limit=${SUMMARY_PAGE_SIZE}&page=${page}`;
-    const [first, frameworks] = await Promise.all([fetchJSON(pageURL(1)), fetchJSON(TREEHERDER_FRAMEWORKS)]);
-    const frameworkNames = new Map(frameworks.map(f => [f.id, f.name]));
-    const pageCount = Math.max(1, Math.ceil(first.count / SUMMARY_PAGE_SIZE));
-    let done = 1;
-    if (onProgress) onProgress(done, pageCount);
-    const rest = await runPool(Array.from({ length: pageCount - 1 }, (_, i) => i + 2), FETCH_CONCURRENCY, async page => {
-        const data = await fetchJSON(pageURL(page));
-        if (onProgress) onProgress(++done, pageCount);
-        return data;
-    });
-
-    // Keyed by alert id: summaries filed while paging shift the pages, so one can come back twice.
-    const alerts = new Map();
-    for (const page of [first, ...rest]) {
-        for (const summary of page.results) {
-            for (const alert of summary.alerts) {
-                if (alert.status !== STATUS_INVALID) continue;
-                alerts.set(alert.id, {
-                    ...alertTest(alert, summary.repository),
-                    summaryId: summary.id,
-                    created: summary.created,
-                    framework: frameworkNames.get(summary.framework) || 'unknown',
-                    isRegression: alert.is_regression,
-                });
-            }
-        }
-    }
-    return [...alerts.values()];
+// Alerts that sheriffs marked invalid, one entry per alert, whatever happened
+// to the rest of their summary. Also returns the suite names made of several
+// words, which comment 0 can't tell apart from a suite followed by a subtest.
+async function fetchInvalidAlerts() {
+    const rows = (await fetchJSON(ALERTS_REDASH_URL)).query_result.data.rows;
+    const suites = [...new Set(rows.map(row => row.suite).filter(suite => suite.includes(' ')))];
+    const alerts = rows
+        .filter(row => row.alert_status === STATUS_INVALID)
+        .map(row => ({
+            suite: row.suite,
+            name: row.test && row.test !== row.suite ? `${row.suite} ${row.test}` : row.suite,
+            repo: row.repo,
+            signatureId: row.signature_id,
+            platform: row.platform,
+            summaryId: row.summary_id,
+            created: row.created,
+            framework: row.framework,
+            isRegression: row.is_regression,
+        }));
+    return { alerts, suites };
 }
 
 // Perf signatures outlive their data, so a signature's task label is taken

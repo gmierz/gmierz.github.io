@@ -47,7 +47,7 @@ async function main() {
         progress('Truncated alert summaries', ++done, truncated.length);
     });
 
-    const invalidAlerts = await fetchInvalidAlerts((d, t) => progress('Invalid alert summaries', d, t));
+    const { alerts: invalidAlerts } = await fetchInvalidAlerts();
 
     const signatures = new Map();
     for (const test of [...bugs.flatMap(bug => bug.parsed.tests), ...invalidAlerts]) {

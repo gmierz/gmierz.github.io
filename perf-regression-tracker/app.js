@@ -5,7 +5,7 @@ const ALERT_CACHE_PREFIX = 'prt-alert-v2-';
 const LEGACY_ALERT_CACHE_PREFIX = 'prt-alert-';
 const TASK_LABEL_CACHE = 'prt-task-labels';
 const TASK_LABEL_FILE = 'task-labels.json';
-const INVALID_ALERTS_CACHE = 'prt-invalid-alerts';
+const INVALID_ALERTS_CACHE = 'prt-invalid-alerts-v2';
 const INVALID_ALERTS_MAX_AGE = 24 * 3600 * 1000;
 const PAGE_SIZE = 100;
 const GROUP_NAMES = {
@@ -13,6 +13,9 @@ const GROUP_NAMES = {
     suite: { one: 'Suite', many: 'suites' },
     label: { one: 'Task label', many: 'task labels' },
 };
+// Filters mirrored in the URL, e.g. ?range=2&group=suite&search=speedometer3
+// or ?range=custom&from=2026-01-01&to=2026-06-30
+const URL_PARAMS = { range: 'filter-range', from: 'filter-from', to: 'filter-to', group: 'filter-group', search: 'filter-search' };
 const NO_SIGNATURE_LABEL = 'Unknown (no signature in comment 0)';
 const NOT_RUNNING_LABEL = 'Unknown (signature no longer running)';
 const RES_KEYS = {
@@ -30,7 +33,11 @@ const state = {
     unparsed: [],
     // Alerts marked invalid in Treeherder, or null until they're loaded.
     invalidAlerts: null,
+    // Date of the oldest invalid alert Treeherder still has.
+    invalidSince: null,
     sort: { key: 'total', dir: -1 },
+    // Column key -> test for the number typed into that column's filter box.
+    columnFilters: {},
     expanded: new Set(),
     visibleRows: PAGE_SIZE,
     // "repo:signature_id" -> task label, or null when it can't be resolved.
@@ -112,6 +119,7 @@ async function load() {
     }
 
     setupFilters();
+    if ($('filter-group').value === 'label') await ensureTaskLabels();
     $('filters').hidden = false;
     $('content').hidden = false;
     setStatus('');
@@ -131,7 +139,7 @@ async function load() {
 function clearLegacyAlertCache() {
     try {
         for (const key of Object.keys(localStorage)) {
-            if (key.startsWith(LEGACY_ALERT_CACHE_PREFIX) && !key.startsWith(ALERT_CACHE_PREFIX)) {
+            if ((key.startsWith(LEGACY_ALERT_CACHE_PREFIX) && !key.startsWith(ALERT_CACHE_PREFIX)) || key === 'prt-invalid-alerts') {
                 localStorage.removeItem(key);
             }
         }
@@ -192,34 +200,51 @@ async function enrichTruncatedAlerts() {
     render();
 }
 
-// Invalid alerts never get a bug, so they come from Treeherder. The listing is
-// slow (about a minute uncached), so it's kept for a day.
+// Comment 0 doesn't mark where a suite's name ends, so parsing takes the first word ("installer"
+// for "installer size"). Treeherder knows the suites with longer names; the longest match wins.
+function applySuiteNames(suites) {
+    const longestFirst = [...suites].sort((a, b) => b.length - a.length);
+    for (const bug of state.bugs) {
+        for (const test of bug.tests) {
+            const suite = longestFirst.find(s => test.name === s || test.name.startsWith(`${s} `));
+            if (suite) test.suite = suite;
+        }
+    }
+}
+
+function oldestAlertDate(alerts) {
+    const oldest = alerts.reduce((min, a) => (a.created < min ? a.created : min), '9');
+    return alerts.length ? new Date(oldest) : null;
+}
+
+// Invalid alerts rarely get a bug, so they come from Treeherder, through redash.
+// The result covers every alert and is large, so the invalid ones are kept for a day.
 async function loadInvalidAlerts() {
-    let alerts = null;
+    let data = null;
     try {
         const cached = JSON.parse(localStorage.getItem(INVALID_ALERTS_CACHE));
-        if (cached && Date.now() - cached.fetchedAt < INVALID_ALERTS_MAX_AGE) alerts = cached.alerts;
+        if (cached && cached.suites && Date.now() - cached.fetchedAt < INVALID_ALERTS_MAX_AGE) data = cached;
     } catch (e) {
         // Storage unavailable or unreadable.
     }
-    if (!alerts) {
+    if (!data) {
         setStatus('Fetching invalid alerts from Treeherder…');
         try {
-            alerts = await fetchInvalidAlerts((done, total) => {
-                setStatus(`Fetching invalid alerts from Treeherder: ${done}/${total} pages…`);
-            });
+            data = await fetchInvalidAlerts();
         } catch (e) {
             console.error(e);
             setStatus(`Failed to fetch invalid alerts from Treeherder: ${e.message}`, true);
             return;
         }
         try {
-            localStorage.setItem(INVALID_ALERTS_CACHE, JSON.stringify({ fetchedAt: Date.now(), alerts }));
+            localStorage.setItem(INVALID_ALERTS_CACHE, JSON.stringify({ fetchedAt: Date.now(), ...data }));
         } catch (e) {
             // Storage full; the alerts just won't be cached.
         }
     }
-    state.invalidAlerts = alerts;
+    applySuiteNames(data.suites);
+    state.invalidAlerts = data.alerts;
+    state.invalidSince = oldestAlertDate(data.alerts);
     setStatus('');
     render();
 }
@@ -324,11 +349,45 @@ function countBy(items, keyFn) {
     return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([key]) => key);
 }
 
+function readURLParams() {
+    const params = new URLSearchParams(location.search);
+    for (const [name, id] of Object.entries(URL_PARAMS)) {
+        const el = $(id);
+        const value = params.get(name);
+        // Ignore values a select doesn't offer.
+        if (value === null || (el.options && ![...el.options].some(o => o.value === value))) continue;
+        el.value = value;
+    }
+}
+
+function writeURLParams() {
+    const params = new URLSearchParams(location.search);
+    const custom = $('filter-range').value === 'custom';
+    for (const [name, id] of Object.entries(URL_PARAMS)) {
+        const value = (name === 'from' || name === 'to') && !custom ? '' : $(id).value.trim();
+        if (value) params.set(name, value);
+        else params.delete(name);
+    }
+    const query = params.toString();
+    history.replaceState(null, '', location.pathname + (query ? `?${query}` : '') + location.hash);
+}
+
+function showCustomDates() {
+    const custom = $('filter-range').value === 'custom';
+    $('custom-from').hidden = !custom;
+    $('custom-to').hidden = !custom;
+}
+
 function setupFilters() {
     fillSelect($('filter-framework'), countBy(state.bugs, b => b.framework));
     fillSelect($('filter-product'), countBy(state.bugs, b => b.product));
-    for (const id of ['filter-range', 'filter-framework', 'filter-product', 'filter-group']) {
+    readURLParams();
+    showCustomDates();
+    setupColumnFilters();
+    for (const id of ['filter-range', 'filter-from', 'filter-to', 'filter-framework', 'filter-product', 'filter-group']) {
         $(id).addEventListener('change', async () => {
+            showCustomDates();
+            writeURLParams();
             state.expanded.clear();
             state.visibleRows = PAGE_SIZE;
             if ($('filter-group').value === 'label') await ensureTaskLabels();
@@ -338,7 +397,7 @@ function setupFilters() {
     let searchTimer = null;
     $('filter-search').addEventListener('input', () => {
         clearTimeout(searchTimer);
-        searchTimer = setTimeout(() => { state.visibleRows = PAGE_SIZE; render(); }, 200);
+        searchTimer = setTimeout(() => { writeURLParams(); state.visibleRows = PAGE_SIZE; render(); }, 200);
     });
     $('show-more').addEventListener('click', () => {
         state.visibleRows += PAGE_SIZE;
@@ -386,6 +445,11 @@ function serializeGroups(groupBy) {
             resolutions: g.counts,
             fix_rate: g.fixRate,
             invalid_alerts: state.invalidAlerts ? g.invalidAlerts.length : null,
+            // Fixed bugs filed since the oldest invalid alert, for comparing with invalid_alerts.
+            fixed_bugs_since_oldest_invalid_alert: state.invalidAlerts ? g.fixedSinceAlerts : null,
+            invalid_vs_fixed: state.invalidAlerts ? invalidVsFixed(g) : null,
+            value: state.invalidAlerts ? valueScore(g) : null,
+            trust_score: state.invalidAlerts ? trustScore(g) : null,
             last_regression: g.last ? g.last.toISOString() : null,
             bugs: g.bugs.map(({ bug, platforms }) => ({ id: bug.id, resolution_group: bug.group, platforms })),
         }));
@@ -421,10 +485,21 @@ async function exportJSON() {
     URL.revokeObjectURL(url);
 }
 
+// A date input's value as a UTC date, or the fallback when it's empty or not a date.
+function inputDate(id, time, fallback) {
+    const date = new Date(`${$(id).value}T${time}Z`);
+    return isNaN(date) ? fallback : date;
+}
+
 function currentFilters() {
     const range = $('filter-range').value;
     let since;
-    if (range.startsWith('since-')) {
+    let until = new Date();
+    if (range === 'custom') {
+        // Both days are included; an empty date leaves that side open.
+        since = inputDate('filter-from', '00:00:00', new Date(DATA_START));
+        until = inputDate('filter-to', '23:59:59.999', until);
+    } else if (range.startsWith('since-')) {
         since = new Date(`${range.slice('since-'.length)}-01-01T00:00:00Z`);
     } else {
         since = new Date();
@@ -432,6 +507,7 @@ function currentFilters() {
     }
     return {
         since,
+        until,
         framework: $('filter-framework').value,
         product: $('filter-product').value,
         groupBy: $('filter-group').value,
@@ -441,7 +517,7 @@ function currentFilters() {
 
 function filterBugs(bugs, filters) {
     return bugs.filter(b =>
-        b.created >= filters.since &&
+        b.created >= filters.since && b.created <= filters.until &&
         (!filters.framework || b.framework === filters.framework) &&
         (!filters.product || b.product === filters.product));
 }
@@ -449,8 +525,9 @@ function filterBugs(bugs, filters) {
 // Alerts have no bug, so the product filter can't be applied to them.
 function filterInvalidAlerts(filters) {
     const since = filters.since.toISOString();
+    const until = filters.until.toISOString();
     return (state.invalidAlerts || []).filter(a =>
-        a.created >= since &&
+        a.created >= since && a.created <= until &&
         (!filters.framework || a.framework === filters.framework));
 }
 
@@ -512,6 +589,10 @@ function aggregateByTest(bugs, groupBy, invalidAlerts = [], invalidOnlyGroups = 
         const topFramework = [...group.frameworks.entries()].sort((a, b) => b[1] - a[1])[0];
         group.framework = topFramework ? topFramework[0] : group.invalidAlerts[0].framework;
         group.fixRate = closed ? group.counts.Fixed / closed : null;
+        // Fixed bugs from the period the invalid alerts cover, so the two can be compared.
+        group.fixedSinceAlerts = group.bugs.filter(({ bug }) => bug.group === 'Fixed' && bug.created >= state.invalidSince).length;
+        // A bug covers a whole alert summary, so invalid alerts count once per summary next to bugs.
+        group.invalidSummaries = new Set(group.invalidAlerts.map(a => a.summaryId)).size;
         group.bugs.sort((a, b) => b.bug.created - a.bug.created);
         return group;
     });
@@ -563,8 +644,7 @@ function renderTiles(bugs, rows, filters) {
     const truncatedLeft = bugs.filter(b => b.truncated && b.testSource === 'comment').length;
     const invalidAlerts = rows.reduce((sum, g) => sum + g.invalidAlerts.length, 0);
     // Treeherder only keeps recent alerts, so the count can start later than the selected range.
-    const oldestAlert = (state.invalidAlerts || []).reduce((min, a) => (a.created < min ? a.created : min), '9');
-    const invalidSince = [filters.since.toISOString(), oldestAlert].sort()[1].slice(0, 10);
+    const invalidSince = formatDate(new Date(Math.max(filters.since, state.invalidSince)));
 
     const tiles = [
         { label: 'Regression bugs', value: bugs.length.toLocaleString(), sub: `${rows.filter(g => g.total).length.toLocaleString()} ${GROUP_NAMES[filters.groupBy].many}` },
@@ -626,7 +706,7 @@ function niceTicks(value) {
 
 function renderChart(bugs, filters) {
     const container = $('chart');
-    const quarters = quartersBetween(filters.since, new Date());
+    const quarters = quartersBetween(filters.since, filters.until);
     const buckets = new Map(quarters.map(q => [q, Object.fromEntries(RESOLUTIONS.map(r => [r, 0]))]));
     for (const bug of bugs) {
         const bucket = buckets.get(quarterKey(bug.created));
@@ -702,18 +782,92 @@ function renderChart(bugs, filters) {
     });
 }
 
+// Share of invalid alerts among a test's invalid alerts and fixed bugs, or null when it has neither.
+function invalidVsFixed(group) {
+    const invalid = group.invalidAlerts.length;
+    const total = invalid + group.fixedSinceAlerts;
+    return total ? invalid / total : null;
+}
+
+// The fix rate with each invalid alert summary counted as one more outcome that wasn't fixed,
+// or null when the test has no resolved bugs and no invalid alerts.
+function valueScore(group) {
+    const outcomes = group.total - group.counts.Open + group.invalidSummaries;
+    return outcomes ? group.counts.Fixed / outcomes : null;
+}
+
+// Fixed bugs as a share of the test's fixed bugs, invalid bugs and invalid alert summaries, or null
+// when it has none of them. Other resolutions are left out, since only fixed and invalid can be relied on.
+function trustScore(group) {
+    const outcomes = group.counts.Fixed + group.counts.Invalid + group.invalidSummaries;
+    return outcomes ? group.counts.Fixed / outcomes : null;
+}
+
+// Parses a column filter such as ">5", "<=20", "3" or "10-50" into a test, or null when it isn't one.
+function parseNumberFilter(text) {
+    const range = text.match(/^(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)$/);
+    if (range) return v => v >= Number(range[1]) && v <= Number(range[2]);
+    const match = text.match(/^(>=|<=|>|<|=)?\s*(\d+(?:\.\d+)?)\s*%?$/);
+    if (!match) return null;
+    const n = Number(match[2]);
+    switch (match[1]) {
+        case '>': return v => v > n;
+        case '>=': return v => v >= n;
+        case '<': return v => v < n;
+        case '<=': return v => v <= n;
+        default: return v => v === n;
+    }
+}
+
+// A rate as the whole percentage its cell shows, so filters match what's on screen.
+function shownPercent(rate) {
+    return rate === null ? null : Math.round(rate * 100);
+}
+
+// `filter` returns the number a cell shows, or null when it shows a dash.
 const COLUMNS = [
     { key: 'key', label: 'Test', sort: g => g.key.toLowerCase() },
     { key: 'framework', label: 'Framework', sort: g => g.framework },
-    { key: 'total', label: 'Bugs', sort: g => g.total, num: true },
+    { key: 'total', label: 'Bugs', sort: g => g.total, num: true, filter: g => g.total },
     { key: 'bar', label: 'Resolutions' },
-    ...RESOLUTIONS.map(r => ({ key: r, label: r, sort: g => g.counts[r], num: true })),
-    { key: 'fixRate', label: 'Fix rate', sort: g => g.fixRate ?? -1, num: true, title: 'Fixed / resolved bugs' },
-    { key: 'invalidAlerts', label: 'Invalid alerts', sort: g => g.invalidAlerts.length, num: true, title: 'Alerts marked invalid in Treeherder (no bug filed), regressions and improvements. Treeherder only keeps recent alerts.' },
+    ...RESOLUTIONS.map(r => ({ key: r, label: r, sort: g => g.counts[r], num: true, filter: g => g.counts[r] })),
+    { key: 'fixRate', label: 'Fix rate', sort: g => g.fixRate ?? -1, num: true, filter: g => shownPercent(g.fixRate), title: 'Fixed / resolved bugs' },
+    { key: 'invalidAlerts', label: 'Invalid alerts', sort: g => g.invalidAlerts.length, num: true, filter: g => g.invalidAlerts.length, title: 'Alerts marked invalid in Treeherder, regressions and improvements. Treeherder only keeps recent alerts.' },
+    { key: 'invalidVsFixed', label: 'Invalid rate', sort: g => invalidVsFixed(g) ?? -1, num: true, filter: g => shownPercent(invalidVsFixed(g)), title: 'Invalid alerts / (invalid alerts + fixed bugs). Only bugs filed since the oldest invalid alert in Treeherder are counted, so both cover the same period.' },
+    { key: 'value', label: 'Value', sort: g => valueScore(g) ?? -1, num: true, filter: g => shownPercent(valueScore(g)), title: 'Fixed bugs / (resolved bugs + invalid alert summaries). The fix rate, lowered by how often the test produced invalid alerts.' },
+    { key: 'trust', label: 'Trust', sort: g => trustScore(g) ?? -1, num: true, filter: g => shownPercent(trustScore(g)), title: 'Fixed bugs / (fixed bugs + invalid bugs + invalid alert summaries). Bugs with other resolutions are left out.' },
     { key: 'last', label: 'Last regression', sort: g => g.last, num: true },
 ];
 
-function renderTable(rows) {
+// One filter box under each number column. Rendered once, so typing doesn't lose focus when the table redraws.
+function setupColumnFilters() {
+    $('tests-filters').innerHTML = COLUMNS.map(c => (c.filter
+        ? `<th class="num"><input class="column-filter" data-key="${escapeHTML(c.key)}" aria-label="Filter ${escapeHTML(c.label)}" title="Filter, e.g. >5, <=20, 3 or 10-50"></th>`
+        : '<th></th>')).join('');
+    let timer = null;
+    $('tests-filters').addEventListener('input', event => {
+        const input = event.target;
+        const text = input.value.trim();
+        const test = parseNumberFilter(text);
+        input.classList.toggle('bad', Boolean(text) && !test);
+        if (test) state.columnFilters[input.dataset.key] = test;
+        else delete state.columnFilters[input.dataset.key];
+        clearTimeout(timer);
+        timer = setTimeout(() => { state.visibleRows = PAGE_SIZE; renderTable(state.lastRows); }, 200);
+    });
+}
+
+function passesColumnFilters(group) {
+    return COLUMNS.every(c => {
+        const test = state.columnFilters[c.key];
+        if (!test) return true;
+        const value = c.filter(group);
+        return value !== null && test(value);
+    });
+}
+
+function renderTable(allRows) {
+    const rows = allRows.filter(passesColumnFilters);
     const column = COLUMNS.find(c => c.key === state.sort.key);
     rows.sort((a, b) => {
         const va = column.sort(a);
@@ -725,17 +879,17 @@ function renderTable(rows) {
 
     const groupLabel = GROUP_NAMES[$('filter-group').value].one;
     $('table-title').textContent = `Resolutions per ${groupLabel.toLowerCase()} (${rows.length.toLocaleString()})`;
-    $('tests-head').innerHTML = `<tr>${COLUMNS.map(c => {
+    $('tests-head').innerHTML = COLUMNS.map(c => {
         const label = c.key === 'key' ? groupLabel : c.label;
         const arrow = state.sort.key === c.key ? (state.sort.dir < 0 ? ' ▾' : ' ▴') : '';
         const swatch = RES_KEYS[c.key] ? `<span class="swatch res-${RES_KEYS[c.key]}"></span>` : '';
         return `<th class="${c.num ? 'num' : ''} ${c.sort ? 'sortable' : ''}" data-key="${escapeHTML(c.key)}" ${c.title ? `title="${escapeHTML(c.title)}"` : ''}>${swatch}${escapeHTML(label)}${arrow}</th>`;
-    }).join('')}</tr>`;
+    }).join('');
     $('tests-head').querySelectorAll('th.sortable').forEach(th => {
         th.addEventListener('click', () => {
             const key = th.dataset.key;
             state.sort = state.sort.key === key ? { key, dir: -state.sort.dir } : { key, dir: key === 'key' || key === 'framework' ? 1 : -1 };
-            renderTable(rows);
+            renderTable(allRows);
         });
     });
 
@@ -752,6 +906,9 @@ function renderTable(rows) {
             ${RESOLUTIONS.map(r => `<td class="num ${g.counts[r] ? '' : 'zero'}">${g.counts[r]}</td>`).join('')}
             <td class="num">${g.fixRate === null ? '–' : Math.round(g.fixRate * 100) + '%'}</td>
             ${renderInvalidCell(g)}
+            ${renderInvalidVsFixedCell(g)}
+            ${renderValueCell(g)}
+            ${renderTrustCell(g)}
             <td class="num">${formatDate(g.last)}</td>
         </tr>`;
         if (expanded) html += `<tr class="detail-row"><td colspan="${COLUMNS.length}">${renderBugDetails(g)}</td></tr>`;
@@ -763,7 +920,7 @@ function renderTable(rows) {
             const key = tr.dataset.key;
             if (state.expanded.has(key)) state.expanded.delete(key);
             else state.expanded.add(key);
-            renderTable(rows);
+            renderTable(allRows);
         });
     });
     $('tests-body').querySelectorAll('.fetch-comments').forEach(button => {
@@ -782,6 +939,25 @@ function renderInvalidCell(group) {
     return `<td class="num ${total ? '' : 'zero'}" title="${regressions} regressions, ${total - regressions} improvements">${total}</td>`;
 }
 
+function renderInvalidVsFixedCell(group) {
+    const share = invalidVsFixed(group);
+    if (!state.invalidAlerts || share === null) return '<td class="num zero">–</td>';
+    return `<td class="num" title="${group.invalidAlerts.length} invalid alerts, ${group.fixedSinceAlerts} fixed bugs filed since ${formatDate(state.invalidSince)}">${Math.round(share * 100)}%</td>`;
+}
+
+function renderValueCell(group) {
+    const value = valueScore(group);
+    if (!state.invalidAlerts || value === null) return '<td class="num zero">–</td>';
+    return `<td class="num" title="${group.counts.Fixed} fixed of ${group.total - group.counts.Open} resolved bugs and ${group.invalidSummaries} invalid alert summaries">${Math.round(value * 100)}%</td>`;
+}
+
+function renderTrustCell(group) {
+    const trust = trustScore(group);
+    if (!state.invalidAlerts || trust === null) return '<td class="num zero">–</td>';
+    const title = `${group.counts.Fixed} fixed bugs, ${group.counts.Invalid} invalid bugs, ${group.invalidSummaries} invalid alert summaries`;
+    return `<td class="num" title="${escapeHTML(title)}">${Math.round(trust * 100)}%</td>`;
+}
+
 // One link per alert summary, newest first, with its number of invalid alerts for this group.
 function renderInvalidAlerts(group) {
     if (!group.invalidAlerts.length) return '';
@@ -795,7 +971,7 @@ function renderInvalidAlerts(group) {
         .map(s => `<span class="invalid-alert">${alertLink(s.id)} <span class="muted">${s.created.slice(0, 10)}${s.count > 1 ? ` · ${s.count} alerts` : ''}</span></span>`);
     return `<div class="invalid-alerts">
         <strong>${group.invalidAlerts.length} invalid alerts in ${summaries.size} alert summaries</strong>
-        <span class="hint">Marked invalid in Treeherder, no bug filed.</span>
+        <span class="hint">Marked invalid in Treeherder.</span>
         <div class="invalid-alert-list">${links.join('')}</div>
     </div>`;
 }

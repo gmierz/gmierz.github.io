@@ -21,7 +21,7 @@
 
         <div class="info-section">
             <p>Performance regressions caught by perf sheriffing since 2021, and how their bugs were resolved, broken down per test. Bugs come from the <code>perf-alert</code> keyword (<a href="https://sql.telemetry.mozilla.org/queries/127896" target="_blank">redash query 127896</a>). The tests in each alert are parsed from the regression table in comment 0. If that table was truncated, the full list comes from the Treeherder alert summary while it's still available (about 1 year).</p>
-            <p>The invalid alerts column counts the alerts each test produced that sheriffs marked invalid in Treeherder, where no bug gets filed. It covers alert summaries that are invalid as a whole, for as long as Treeherder keeps them (a bit over a year), and ignores the product filter.</p>
+            <p>The invalid alerts column counts the alerts each test produced that sheriffs marked invalid in Treeherder, where a bug is rarely filed (<a href="https://sql.telemetry.mozilla.org/queries/132569" target="_blank">redash query 132569</a>). It covers the alerts Treeherder still has (a bit over a year), and ignores the product filter. The invalid rate column is that count as a percentage of the test's invalid alerts plus its fixed bugs filed over the same period. The value column is the fix rate lowered by how often the test produced invalid alerts: fixed bugs divided by resolved bugs plus invalid alert summaries. An alert summary with several invalid alerts for the test counts once, like a bug does.</p>
             <p>Grouping by task label uses the label of the latest job that ran each test's perf signature. Signatures that stopped running before their label was recorded are grouped as unknown, which covers most bugs from before 2025.</p>
         </div>
 
@@ -35,7 +35,14 @@
                     <option value="3">Last 3 years</option>
                     <option value="5">Last 5 years</option>
                     <option value="since-2021" selected>Since 2021</option>
+                    <option value="custom">Custom dates</option>
                 </select>
+            </label>
+            <label id="custom-from" hidden>From
+                <input id="filter-from" type="date" min="2021-01-01">
+            </label>
+            <label id="custom-to" hidden>To
+                <input id="filter-to" type="date" min="2021-01-01">
             </label>
             <label>Framework
                 <select id="filter-framework"><option value="">All</option></select>
@@ -69,11 +76,14 @@
             <section class="panel viz-root">
                 <div class="panel-header">
                     <h2 id="table-title">Resolutions per test</h2>
-                    <span class="hint">Click a row to see its bugs. Click a column header to sort.</span>
+                    <span class="hint">Click a row to see its bugs. Click a column header to sort. Filter number columns with &gt;5, &lt;=20, 3 or 10-50.</span>
                 </div>
                 <div class="table-wrap">
                     <table class="tests-table">
-                        <thead id="tests-head"></thead>
+                        <thead>
+                            <tr id="tests-head"></tr>
+                            <tr id="tests-filters"></tr>
+                        </thead>
                         <tbody id="tests-body"></tbody>
                     </table>
                 </div>

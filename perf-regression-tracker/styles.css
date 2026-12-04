@@ -68,7 +68,7 @@ code {
 }
 
 .container {
-    max-width: 1400px;
+    max-width: 1800px;
     margin: 0 auto;
     padding: 20px;
 }
@@ -170,6 +170,10 @@ header h1 {
     font-size: 0.8rem;
     font-weight: 600;
     color: var(--text-secondary);
+}
+
+.filters label[hidden] {
+    display: none;
 }
 
 .filters label.search {
@@ -367,6 +371,24 @@ th {
     position: sticky;
     top: 0;
     background: var(--surface-1);
+}
+
+.column-filter {
+    width: 100%;
+    min-width: 44px;
+    padding: 2px 4px;
+    font: inherit;
+    font-size: 0.75rem;
+    text-align: right;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--surface-1);
+    color: var(--text-primary);
+}
+
+/* Text that isn't a filter yet, such as a lone ">". */
+.column-filter.bad {
+    border-color: #d64545;
 }
 
 th.sortable {
