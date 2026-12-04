@@ -21,6 +21,7 @@
 
         <div class="info-section">
             <p>Performance regressions caught by perf sheriffing since 2021, and how their bugs were resolved, broken down per test. Bugs come from the <code>perf-alert</code> keyword (<a href="https://sql.telemetry.mozilla.org/queries/127896" target="_blank">redash query 127896</a>). The tests in each alert are parsed from the regression table in comment 0. If that table was truncated, the full list comes from the Treeherder alert summary while it's still available (about 1 year).</p>
+            <p>The invalid alerts column counts the alerts each test produced that sheriffs marked invalid in Treeherder, where no bug gets filed. It covers alert summaries that are invalid as a whole, for as long as Treeherder keeps them (a bit over a year), and ignores the product filter.</p>
             <p>Grouping by task label uses the label of the latest job that ran each test's perf signature. Signatures that stopped running before their label was recorded are grouped as unknown, which covers most bugs from before 2025.</p>
         </div>
 

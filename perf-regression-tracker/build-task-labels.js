@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Builds task-labels.json: a map of perf signature ("repo:signature_id") to
 // the Taskcluster task label that runs it, for every signature referenced by
-// the regression bugs the dashboard shows.
+// the regression bugs and invalid alerts the dashboard shows.
 //
 // A signature's label comes from its most recent job, and Treeherder expires
 // jobs after a few months, so signatures that stopped running before then
@@ -15,7 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const {
     fetchBugList, fetchDescriptions, parseDescription, fetchAlertSummaryTests,
-    fetchTaskLabels, runPool,
+    fetchInvalidAlerts, fetchTaskLabels, runPool,
 } = require('./parse.js');
 
 const OUTPUT = path.join(__dirname, 'task-labels.json');
@@ -47,11 +47,11 @@ async function main() {
         progress('Truncated alert summaries', ++done, truncated.length);
     });
 
+    const invalidAlerts = await fetchInvalidAlerts((d, t) => progress('Invalid alert summaries', d, t));
+
     const signatures = new Map();
-    for (const bug of bugs) {
-        for (const test of bug.parsed.tests) {
-            if (test.signatureId) signatures.set(`${test.repo}:${test.signatureId}`, { repo: test.repo, signatureId: test.signatureId });
-        }
+    for (const test of [...bugs.flatMap(bug => bug.parsed.tests), ...invalidAlerts]) {
+        if (test.signatureId) signatures.set(`${test.repo}:${test.signatureId}`, { repo: test.repo, signatureId: test.signatureId });
     }
     const missing = [...signatures].filter(([key]) => !labels.get(key)).map(([, s]) => s);
     console.error(`${signatures.size} signatures, ${missing.length} without a label`);

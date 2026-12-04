@@ -493,6 +493,22 @@ td.strong {
     color: var(--text-secondary);
 }
 
+.invalid-alerts {
+    margin-top: 10px;
+    font-size: 0.8rem;
+}
+
+.invalid-alert-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 16px;
+    margin-top: 4px;
+}
+
+.invalid-alert {
+    white-space: nowrap;
+}
+
 .pill {
     display: inline-flex;
     align-items: center;

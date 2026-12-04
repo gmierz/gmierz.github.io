@@ -4,7 +4,11 @@
 const REDASH_URL = 'https://sql.telemetry.mozilla.org/api/queries/127896/results.json?api_key=Idg0N71FyFDeAeggxj55XhnrDBqGDlJOjUziZlUl';
 const BUGZILLA_REST = 'https://bugzilla.mozilla.org/rest/bug';
 const TREEHERDER_ALERT_SUMMARY = 'https://treeherder.mozilla.org/api/performance/alertsummary/';
+const TREEHERDER_FRAMEWORKS = 'https://treeherder.mozilla.org/api/performance/framework/';
 const TREEHERDER_PROJECT = 'https://treeherder.mozilla.org/api/project';
+// Treeherder uses the same value for invalid alert summaries and invalid alerts.
+const STATUS_INVALID = 3;
+const SUMMARY_PAGE_SIZE = 50;
 const BUG_BATCH_SIZE = 200;
 const FETCH_CONCURRENCY = 4;
 const YEARS_BACK = 5;
@@ -193,25 +197,64 @@ async function fetchAlertSummary(alertId) {
     return (data.results && data.results[0]) || null;
 }
 
+function alertTest(alert, repo) {
+    const sig = alert.series_signature;
+    return {
+        suite: sig.suite,
+        name: sig.test && sig.test !== sig.suite ? `${sig.suite} ${sig.test}` : sig.suite,
+        repo,
+        signatureId: sig.id,
+        platform: sig.machine_platform,
+    };
+}
+
 async function fetchAlertSummaryTests(alertId) {
     const summary = await fetchAlertSummary(alertId);
     if (!summary) return null;
     return summary.alerts
         .filter(alert => alert.is_regression)
-        .map(alert => {
-            const sig = alert.series_signature;
-            const name = sig.test && sig.test !== sig.suite ? `${sig.suite} ${sig.test}` : sig.suite;
-            return {
-                suite: sig.suite,
-                name,
-                repo: summary.repository,
-                signatureId: sig.id,
-                platform: sig.machine_platform,
-                options: (sig.extra_options || []).join(' '),
-                ratio: Math.round(Math.abs(alert.amount_pct)),
-                values: `${alert.prev_value} -> ${alert.new_value}`,
-            };
-        });
+        .map(alert => ({
+            ...alertTest(alert, summary.repository),
+            options: (alert.series_signature.extra_options || []).join(' '),
+            ratio: Math.round(Math.abs(alert.amount_pct)),
+            values: `${alert.prev_value} -> ${alert.new_value}`,
+        }));
+}
+
+// Alerts that sheriffs marked invalid, one entry per alert. The API can only
+// filter on the summary's status, and listing every summary is too slow, so
+// this covers summaries that are invalid as a whole. Invalid alerts inside a
+// summary that also has valid alerts are not included.
+async function fetchInvalidAlerts(onProgress) {
+    const pageURL = page => `${TREEHERDER_ALERT_SUMMARY}?status=${STATUS_INVALID}&limit=${SUMMARY_PAGE_SIZE}&page=${page}`;
+    const [first, frameworks] = await Promise.all([fetchJSON(pageURL(1)), fetchJSON(TREEHERDER_FRAMEWORKS)]);
+    const frameworkNames = new Map(frameworks.map(f => [f.id, f.name]));
+    const pageCount = Math.max(1, Math.ceil(first.count / SUMMARY_PAGE_SIZE));
+    let done = 1;
+    if (onProgress) onProgress(done, pageCount);
+    const rest = await runPool(Array.from({ length: pageCount - 1 }, (_, i) => i + 2), FETCH_CONCURRENCY, async page => {
+        const data = await fetchJSON(pageURL(page));
+        if (onProgress) onProgress(++done, pageCount);
+        return data;
+    });
+
+    // Keyed by alert id: summaries filed while paging shift the pages, so one can come back twice.
+    const alerts = new Map();
+    for (const page of [first, ...rest]) {
+        for (const summary of page.results) {
+            for (const alert of summary.alerts) {
+                if (alert.status !== STATUS_INVALID) continue;
+                alerts.set(alert.id, {
+                    ...alertTest(alert, summary.repository),
+                    summaryId: summary.id,
+                    created: summary.created,
+                    framework: frameworkNames.get(summary.framework) || 'unknown',
+                    isRegression: alert.is_regression,
+                });
+            }
+        }
+    }
+    return [...alerts.values()];
 }
 
 // Perf signatures outlive their data, so a signature's task label is taken
@@ -296,6 +339,6 @@ async function fetchTaskLabels(signatures, onProgress) {
 if (typeof module !== 'undefined') {
     module.exports = {
         RESOLUTIONS, resolutionGroup, runPool, fetchBugList, fetchDescriptions,
-        parseDescription, fetchAlertSummaryTests, splitTestCell, fetchLastUserComments, fetchTaskLabels,
+        parseDescription, fetchAlertSummaryTests, fetchInvalidAlerts, splitTestCell, fetchLastUserComments, fetchTaskLabels,
     };
 }

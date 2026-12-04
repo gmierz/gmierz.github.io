@@ -5,6 +5,8 @@ const ALERT_CACHE_PREFIX = 'prt-alert-v2-';
 const LEGACY_ALERT_CACHE_PREFIX = 'prt-alert-';
 const TASK_LABEL_CACHE = 'prt-task-labels';
 const TASK_LABEL_FILE = 'task-labels.json';
+const INVALID_ALERTS_CACHE = 'prt-invalid-alerts';
+const INVALID_ALERTS_MAX_AGE = 24 * 3600 * 1000;
 const PAGE_SIZE = 100;
 const GROUP_NAMES = {
     name: { one: 'Test', many: 'tests' },
@@ -26,6 +28,8 @@ const RES_KEYS = {
 const state = {
     bugs: [],
     unparsed: [],
+    // Alerts marked invalid in Treeherder, or null until they're loaded.
+    invalidAlerts: null,
     sort: { key: 'total', dir: -1 },
     expanded: new Set(),
     visibleRows: PAGE_SIZE,
@@ -115,7 +119,8 @@ async function load() {
     renderUnparsed();
     clearLegacyAlertCache();
     await enrichTruncatedAlerts();
-    // Truncated alerts may have added signatures the labels don't cover yet.
+    await loadInvalidAlerts();
+    // Truncated and invalid alerts may have added signatures the labels don't cover yet.
     if (state.taskLabels) {
         state.taskLabelsPromise = null;
         await ensureTaskLabels();
@@ -187,6 +192,38 @@ async function enrichTruncatedAlerts() {
     render();
 }
 
+// Invalid alerts never get a bug, so they come from Treeherder. The listing is
+// slow (about a minute uncached), so it's kept for a day.
+async function loadInvalidAlerts() {
+    let alerts = null;
+    try {
+        const cached = JSON.parse(localStorage.getItem(INVALID_ALERTS_CACHE));
+        if (cached && Date.now() - cached.fetchedAt < INVALID_ALERTS_MAX_AGE) alerts = cached.alerts;
+    } catch (e) {
+        // Storage unavailable or unreadable.
+    }
+    if (!alerts) {
+        setStatus('Fetching invalid alerts from Treeherder…');
+        try {
+            alerts = await fetchInvalidAlerts((done, total) => {
+                setStatus(`Fetching invalid alerts from Treeherder: ${done}/${total} pages…`);
+            });
+        } catch (e) {
+            console.error(e);
+            setStatus(`Failed to fetch invalid alerts from Treeherder: ${e.message}`, true);
+            return;
+        }
+        try {
+            localStorage.setItem(INVALID_ALERTS_CACHE, JSON.stringify({ fetchedAt: Date.now(), alerts }));
+        } catch (e) {
+            // Storage full; the alerts just won't be cached.
+        }
+    }
+    state.invalidAlerts = alerts;
+    setStatus('');
+    render();
+}
+
 // ---------------------------------------------------------------------------
 // Task labels
 // ---------------------------------------------------------------------------
@@ -240,11 +277,9 @@ async function loadTaskLabels() {
     for (const [key, label] of Object.entries(cache)) if (!labels.get(key)) labels.set(key, label);
 
     const missing = new Map();
-    for (const bug of state.bugs) {
-        for (const test of bug.tests) {
-            const key = signatureKey(test);
-            if (key && !labels.has(key)) missing.set(key, { repo: test.repo, signatureId: test.signatureId });
-        }
+    for (const test of [...state.bugs.flatMap(bug => bug.tests), ...(state.invalidAlerts || [])]) {
+        const key = signatureKey(test);
+        if (key && !labels.has(key)) missing.set(key, { repo: test.repo, signatureId: test.signatureId });
     }
     if (missing.size) {
         const found = await fetchTaskLabels([...missing.values()], (message, done, total) => {
@@ -341,7 +376,7 @@ function serializeBug(bug) {
 }
 
 function serializeGroups(groupBy) {
-    return aggregateByTest(state.bugs, groupBy)
+    return aggregateByTest(state.bugs, groupBy, state.invalidAlerts || [])
         .sort((a, b) => b.total - a.total)
         .map(g => ({
             [{ name: 'test', suite: 'suite', label: 'task_label' }[groupBy]]: g.key,
@@ -350,7 +385,8 @@ function serializeGroups(groupBy) {
             total_bugs: g.total,
             resolutions: g.counts,
             fix_rate: g.fixRate,
-            last_regression: g.last.toISOString(),
+            invalid_alerts: state.invalidAlerts ? g.invalidAlerts.length : null,
+            last_regression: g.last ? g.last.toISOString() : null,
             bugs: g.bugs.map(({ bug, platforms }) => ({ id: bug.id, resolution_group: bug.group, platforms })),
         }));
 }
@@ -368,6 +404,8 @@ async function exportJSON() {
         resolution_groups: RESOLUTIONS,
         regression_bugs: state.bugs.map(serializeBug),
         bugs_without_regression_table: state.unparsed.map(serializeBug),
+        // From Treeherder alert summaries that are invalid as a whole; null if not loaded yet.
+        invalid_alerts: state.invalidAlerts && state.invalidAlerts.map(alert => ({ ...alert, task_label: taskLabelFor(alert) })),
         tests: serializeGroups('name'),
         suites: serializeGroups('suite'),
         task_labels: serializeGroups('label'),
@@ -408,31 +446,47 @@ function filterBugs(bugs, filters) {
         (!filters.product || b.product === filters.product));
 }
 
+// Alerts have no bug, so the product filter can't be applied to them.
+function filterInvalidAlerts(filters) {
+    const since = filters.since.toISOString();
+    return (state.invalidAlerts || []).filter(a =>
+        a.created >= since &&
+        (!filters.framework || a.framework === filters.framework));
+}
+
 // ---------------------------------------------------------------------------
 // Aggregation
 // ---------------------------------------------------------------------------
 
-function aggregateByTest(bugs, groupBy) {
+function groupKey(test, groupBy) {
+    return groupBy === 'suite' ? test.suite : groupBy === 'label' ? taskLabelFor(test) : test.name;
+}
+
+function newGroup(key) {
+    return {
+        key,
+        suites: new Set(),
+        frameworks: new Map(),
+        bugs: [],
+        invalidAlerts: [],
+        counts: Object.fromEntries(RESOLUTIONS.map(r => [r, 0])),
+        last: null,
+    };
+}
+
+// With invalidOnlyGroups, tests that only ever produced invalid alerts get a group too.
+function aggregateByTest(bugs, groupBy, invalidAlerts = [], invalidOnlyGroups = true) {
     const groups = new Map();
     for (const bug of bugs) {
         const seen = new Map();
         for (const test of bug.tests) {
-            const key = groupBy === 'suite' ? test.suite : groupBy === 'label' ? taskLabelFor(test) : test.name;
+            const key = groupKey(test, groupBy);
             if (!seen.has(key)) seen.set(key, { platforms: new Set(), suites: new Set() });
             seen.get(key).platforms.add(test.platform);
             seen.get(key).suites.add(test.suite);
         }
         for (const [key, { platforms, suites }] of seen) {
-            if (!groups.has(key)) {
-                groups.set(key, {
-                    key,
-                    suites: new Set(),
-                    frameworks: new Map(),
-                    bugs: [],
-                    counts: Object.fromEntries(RESOLUTIONS.map(r => [r, 0])),
-                    last: null,
-                });
-            }
+            if (!groups.has(key)) groups.set(key, newGroup(key));
             const group = groups.get(key);
             for (const suite of suites) group.suites.add(suite);
             group.bugs.push({ bug, platforms: [...platforms].sort() });
@@ -441,11 +495,22 @@ function aggregateByTest(bugs, groupBy) {
             if (!group.last || bug.created > group.last) group.last = bug.created;
         }
     }
+    for (const alert of invalidAlerts) {
+        const key = groupKey(alert, groupBy);
+        if (!groups.has(key)) {
+            if (!invalidOnlyGroups) continue;
+            groups.set(key, newGroup(key));
+        }
+        const group = groups.get(key);
+        group.suites.add(alert.suite);
+        group.invalidAlerts.push(alert);
+    }
     return [...groups.values()].map(group => {
         const total = group.bugs.length;
         const closed = total - group.counts.Open;
         group.total = total;
-        group.framework = [...group.frameworks.entries()].sort((a, b) => b[1] - a[1])[0][0];
+        const topFramework = [...group.frameworks.entries()].sort((a, b) => b[1] - a[1])[0];
+        group.framework = topFramework ? topFramework[0] : group.invalidAlerts[0].framework;
         group.fixRate = closed ? group.counts.Fixed / closed : null;
         group.bugs.sort((a, b) => b.bug.created - a.bug.created);
         return group;
@@ -473,7 +538,8 @@ function median(values) {
 function render() {
     const filters = currentFilters();
     let bugs = filterBugs(state.bugs, filters);
-    let rows = aggregateByTest(bugs, filters.groupBy).filter(g => matchesSearch(g, filters.search));
+    let rows = aggregateByTest(bugs, filters.groupBy, filterInvalidAlerts(filters), !filters.product)
+        .filter(g => matchesSearch(g, filters.search));
     if (filters.search) {
         // Scope the tiles and chart to the bugs behind the matching tests.
         const ids = new Set(rows.flatMap(g => g.bugs.map(({ bug }) => bug.id)));
@@ -495,14 +561,21 @@ function renderTiles(bugs, rows, filters) {
         .map(b => (b.resolved - b.created) / 86400000);
     const medianDays = median(daysToFix);
     const truncatedLeft = bugs.filter(b => b.truncated && b.testSource === 'comment').length;
+    const invalidAlerts = rows.reduce((sum, g) => sum + g.invalidAlerts.length, 0);
+    // Treeherder only keeps recent alerts, so the count can start later than the selected range.
+    const oldestAlert = (state.invalidAlerts || []).reduce((min, a) => (a.created < min ? a.created : min), '9');
+    const invalidSince = [filters.since.toISOString(), oldestAlert].sort()[1].slice(0, 10);
 
     const tiles = [
-        { label: 'Regression bugs', value: bugs.length.toLocaleString(), sub: `${rows.length.toLocaleString()} ${GROUP_NAMES[filters.groupBy].many}` },
+        { label: 'Regression bugs', value: bugs.length.toLocaleString(), sub: `${rows.filter(g => g.total).length.toLocaleString()} ${GROUP_NAMES[filters.groupBy].many}` },
         { label: 'Fixed', value: pct(counts.Fixed, closed), sub: `${counts.Fixed.toLocaleString()} of ${closed.toLocaleString()} resolved` },
         { label: "Won't fix", value: pct(counts["Won't fix"], closed), sub: `${counts["Won't fix"].toLocaleString()} bugs` },
         { label: 'Invalid / duplicate', value: pct(counts.Invalid + counts.Duplicate, closed), sub: `${(counts.Invalid + counts.Duplicate).toLocaleString()} bugs` },
         { label: 'Still open', value: counts.Open.toLocaleString(), sub: pct(counts.Open, bugs.length) + ' of all' },
         { label: 'Median time to fix', value: medianDays === null ? '–' : `${Math.round(medianDays)}d`, sub: 'creation to resolution' },
+        state.invalidAlerts
+            ? { label: 'Invalid alerts', value: invalidAlerts.toLocaleString(), sub: `in Treeherder since ${invalidSince}` }
+            : { label: 'Invalid alerts', value: '–', sub: 'not loaded from Treeherder' },
     ];
     $('tiles').innerHTML = tiles.map(t => `
         <div class="tile">
@@ -636,6 +709,7 @@ const COLUMNS = [
     { key: 'bar', label: 'Resolutions' },
     ...RESOLUTIONS.map(r => ({ key: r, label: r, sort: g => g.counts[r], num: true })),
     { key: 'fixRate', label: 'Fix rate', sort: g => g.fixRate ?? -1, num: true, title: 'Fixed / resolved bugs' },
+    { key: 'invalidAlerts', label: 'Invalid alerts', sort: g => g.invalidAlerts.length, num: true, title: 'Alerts marked invalid in Treeherder (no bug filed), regressions and improvements. Treeherder only keeps recent alerts.' },
     { key: 'last', label: 'Last regression', sort: g => g.last, num: true },
 ];
 
@@ -677,6 +751,7 @@ function renderTable(rows) {
             <td><div class="res-bar">${bar}</div></td>
             ${RESOLUTIONS.map(r => `<td class="num ${g.counts[r] ? '' : 'zero'}">${g.counts[r]}</td>`).join('')}
             <td class="num">${g.fixRate === null ? '–' : Math.round(g.fixRate * 100) + '%'}</td>
+            ${renderInvalidCell(g)}
             <td class="num">${formatDate(g.last)}</td>
         </tr>`;
         if (expanded) html += `<tr class="detail-row"><td colspan="${COLUMNS.length}">${renderBugDetails(g)}</td></tr>`;
@@ -698,6 +773,31 @@ function renderTable(rows) {
     const more = $('show-more');
     more.hidden = rows.length <= state.visibleRows;
     more.textContent = `Show more (${(rows.length - visible.length).toLocaleString()} remaining)`;
+}
+
+function renderInvalidCell(group) {
+    if (!state.invalidAlerts) return '<td class="num zero">–</td>';
+    const total = group.invalidAlerts.length;
+    const regressions = group.invalidAlerts.filter(a => a.isRegression).length;
+    return `<td class="num ${total ? '' : 'zero'}" title="${regressions} regressions, ${total - regressions} improvements">${total}</td>`;
+}
+
+// One link per alert summary, newest first, with its number of invalid alerts for this group.
+function renderInvalidAlerts(group) {
+    if (!group.invalidAlerts.length) return '';
+    const summaries = new Map();
+    for (const alert of group.invalidAlerts) {
+        if (!summaries.has(alert.summaryId)) summaries.set(alert.summaryId, { id: alert.summaryId, created: alert.created, count: 0 });
+        summaries.get(alert.summaryId).count++;
+    }
+    const links = [...summaries.values()]
+        .sort((a, b) => (a.created < b.created ? 1 : -1))
+        .map(s => `<span class="invalid-alert">${alertLink(s.id)} <span class="muted">${s.created.slice(0, 10)}${s.count > 1 ? ` · ${s.count} alerts` : ''}</span></span>`);
+    return `<div class="invalid-alerts">
+        <strong>${group.invalidAlerts.length} invalid alerts in ${summaries.size} alert summaries</strong>
+        <span class="hint">Marked invalid in Treeherder, no bug filed.</span>
+        <div class="invalid-alert-list">${links.join('')}</div>
+    </div>`;
 }
 
 const COMMENT_PREVIEW_CHARS = 400;
@@ -730,6 +830,7 @@ function renderLastComment(bug) {
 }
 
 function renderBugDetails(group) {
+    if (!group.bugs.length) return renderInvalidAlerts(group);
     const loading = state.commentsLoading.has(group.key);
     const showComments = group.bugs.some(({ bug }) => state.lastComments.has(bug.id));
     const buttonText = loading ? 'Fetching comments…' : showComments ? 'Refresh last comments' : 'Fetch last comments';
@@ -752,7 +853,7 @@ function renderBugDetails(group) {
                 ${showComments ? `<td class="last-comment">${renderLastComment(bug)}</td>` : ''}
             </tr>`).join('')}
         </tbody>
-    </table>`;
+    </table>${renderInvalidAlerts(group)}`;
 }
 
 function renderUnparsed() {
